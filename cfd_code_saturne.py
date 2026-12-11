@@ -31,8 +31,27 @@ solved wrong.
 The steady SIMPLE algorithm, laminar, for `iterations` steps. The flow rate is
 code_saturne's own mass flux through the outlets; the model is the boundary
 coloured by the pressure in the cell behind each face.
+
+What goes back is that model at `path`, plus `findings`: what the analysis has
+to say about the part, and `measurements`: the numbers it arrived at, under
+PartCAD's names and in SI, which is what code_saturne solves in and what
+PartCAD states a flow in --
+
+    flow_rate     m^3/s   the volume of fluid leaving through the outlets each second
+    peak_speed    m/s     the highest speed of the fluid, over the cell centres
+    mean_speed    m/s     flow_rate over the outlets' total area
+    reynolds              the Reynolds number at the outlets
+
+-- but not `pressure_drop`, which this script cannot read honestly (see
+'_measurements'). A part that states a `validation:` is judged by those,
+against limits of its own (`flow_rate >= 1.5e-6 and peak_speed <= 0.05`), and
+the findings of this package's thresholds are only reported beside it. A part
+that states none passes when `findings` is empty, which is what
+`pc qual test`'s `cfd` check requires of it. The one-line summary of the run is
+a note, which PartCAD logs as INFO.
 """
 
+import math
 import os
 import re
 import sys
@@ -134,11 +153,74 @@ def _analyse(path, request):
     support.write_glb(path, vertices, triangles, values)
 
     outlet_area = sum(float(record["area"]) for record in outlet_records) * saturne.M2_PER_MM2
-    mean_speed = flow / outlet_area if outlet_area else 0.0
-    peak_speed = max(speeds, default=0.0)
-    reynolds = density * abs(mean_speed) * (4.0 * outlet_area / 3.141592653589793) ** 0.5 / viscosity
-
+    measured = _measurements(flow, speeds, outlet_area, density, viscosity)
     settled = _settled(residuals, float(request.get("residual_drop", 1e-3)))
+    findings.extend(_verdict(measured, settled, iterations, request))
+    return {
+        "success": True,
+        "findings": findings,
+        # What a part's 'validation:' reads, reported whether or not there is a
+        # finding: a threshold of this package's that failed is one the part's
+        # own limits may have replaced. A PartCAD older than the one that reads
+        # it leaves it unread.
+        "measurements": measured,
+        # Said of every run, and a note rather than a warning, which PartCAD
+        # logs as INFO: a run that found nothing is not something to act on.
+        "notes": [_summary(measured, drive, mesh.element_count)],
+    }
+
+
+def _measurements(flow, speeds, outlet_area, density, viscosity):
+    """The numbers of a run, by the names PartCAD reads them under ('partcad.cae.MEASUREMENTS').
+
+    `flow` in m^3/s (code_saturne's mass flow through the outlets, over the
+    density), `speeds` the fluid's speed in m/s in every cell -- a finite volume
+    solver's velocity is a cell's, at its centre, so the peak is over the cell
+    centres and not the mesh's nodes -- `outlet_area` in m^2, `density` in
+    kg/m^3 and `viscosity` in Pa*s. All SI, which is what code_saturne solves in
+    and what PartCAD states a flow in, so nothing here is converted. A number
+    that cannot be worked out -- a speed with no area to spread the flow over --
+    is left out rather than said as nought.
+
+    `pressure_drop` is left out on purpose, and the drive is not reported under
+    its name. The inlets are code_saturne's free inlets, which fix a reservoir's
+    *total* pressure, and the static pressure on an inlet face is that less the
+    dynamic pressure of the flow through it; only the outlets' static pressure
+    is known, being the one imposed. What is read here does not give the
+    inlets': the pressure is read in the fluid's cells, and a cell's is off the
+    face's by the gradient across half a cell -- on a mesh like the example
+    pipe's, of the same order as the dynamic pressure that is the difference to
+    be measured -- and the boundary faces are read without the zone each is in.
+    Reporting it needs code_saturne's own pressure on the inlet faces, from the
+    boundary part of its output where it writes one, with each face attributed
+    to its zone by matching it against the mesh's groups; and that can only be
+    tried with code_saturne at hand.
+    """
+    measured = {"flow_rate": float(flow)}
+    if speeds:
+        measured["peak_speed"] = float(max(speeds))
+    if outlet_area > 0:
+        mean_speed = flow / outlet_area
+        measured["mean_speed"] = float(mean_speed)
+        # Over the diameter of a round outlet of that area: the formula Elmer's
+        # and MOOSE's implementations use, so that the number means the same
+        # whichever of them ran.
+        measured["reynolds"] = float(density * abs(mean_speed) * math.sqrt(4.0 * outlet_area / math.pi) / viscosity)
+    return measured
+
+
+def _verdict(measured, settled, iterations, request):
+    """The findings of a run's numbers.
+
+    Two say the answer cannot be trusted, and name no limit: a flow that did not
+    settle, and one too fast for a laminar model. A part's own `validation:`
+    does not excuse either, since its limits would be read off numbers that are
+    not the flow's. The others are this package's thresholds, parameters of the
+    file type, and each names the one that decided it as `limit`: a part that
+    states a `validation:` has replaced them with limits of its own, and PartCAD
+    does not fail it over one of them.
+    """
+    findings = []
     if not settled:
         findings.append(
             {
@@ -147,7 +229,8 @@ def _analyse(path, request):
                 "Raise 'iterations'." % iterations,
             }
         )
-    if reynolds > TURBULENT_REYNOLDS:
+    reynolds = measured.get("reynolds")
+    if reynolds is not None and reynolds > TURBULENT_REYNOLDS:
         findings.append(
             {
                 "severity": WARNING,
@@ -155,15 +238,18 @@ def _analyse(path, request):
                 "is laminar." % (reynolds, TURBULENT_REYNOLDS),
             }
         )
+    peak_speed = measured.get("peak_speed")
     limit = request.get("max_velocity")
-    if limit is not None and peak_speed > float(limit):
+    if limit is not None and peak_speed is not None and peak_speed > float(limit):
         findings.append(
             {
                 "severity": WARNING,
                 "message": "The flow reaches %.3g m/s, past the %.3g m/s it is allowed." % (peak_speed, float(limit)),
                 "where": "peak speed",
+                "limit": "max_velocity",
             }
         )
+    flow = measured["flow_rate"]
     minimum = request.get("min_flow_rate")
     if minimum is not None and flow < float(minimum):
         findings.append(
@@ -171,17 +257,22 @@ def _analyse(path, request):
                 "severity": WARNING,
                 "message": "The part passes %.4g m^3/s, short of the %.4g m^3/s it has to." % (flow, float(minimum)),
                 "where": "flow rate",
+                "limit": "min_flow_rate",
             }
         )
-    return {
-        "success": True,
-        "findings": findings,
-        "warnings": [
-            "Flow rate %.4g m^3/s (%.4g L/min), mean outlet speed %.4g m/s, peak speed %.4g m/s, Reynolds number "
-            "%.3g, driven by %.4g Pa, over %d elements"
-            % (flow, flow * 60000.0, mean_speed, peak_speed, reynolds, drive, mesh.element_count)
-        ],
-    }
+    return findings
+
+
+def _summary(measured, drive, elements):
+    """The one line said of every run: what it measured, what drove it, and over how many cells."""
+    flow = measured["flow_rate"]
+    said = "Flow rate %.4g m^3/s (%.4g L/min)" % (flow, flow * 60000.0)
+    for name, label in (("mean_speed", "mean outlet speed %.4g m/s"), ("peak_speed", "peak speed %.4g m/s")):
+        if name in measured:
+            said += ", " + label % measured[name]
+    if "reynolds" in measured:
+        said += ", Reynolds number %.3g" % measured["reynolds"]
+    return said + ", driven by %.4g Pa, over %d elements" % (drive, elements)
 
 
 def _outflow(log):
